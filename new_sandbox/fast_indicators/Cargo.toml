@@ -1,0 +1,13 @@
+[package]
+name = "cfd_fast"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+path = "lib.rs"
+
+[profile.release]
+opt-level = 3
+# No fast-math anywhere: every result must be bit-identical to the Python
+# loop it replaces (same operations, same order, IEEE f64).
