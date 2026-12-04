@@ -98,8 +98,14 @@ def series_category(venue: str, series: str) -> str:
 #:   taker: ceil_cent(M * 0.07 * C * P * (1 - P))
 #:   maker: ceil_cent(M * 0.0175 * C * P * (1 - P))
 #: Multiplier M defaults to 1.0 (override per category if needed).
+#: Verified 2026-12-04 against the public API (`GET /trade-api/v2/series/<ticker>`):
+#: every series in KALSHI_SERIES_CATEGORY has `fee_multiplier = 1` (INX/NASDAQ100
+#: no longer get the old 0.035 half rate) and `fee_type = "quadratic"`, i.e. NO
+#: maker fee, except those in KALSHI_MAKER_FEE_SERIES (`quadratic_with_maker_fees`).
+#: Unknown series are charged the maker fee (conservative).
 KALSHI_TAKER_RATE = 0.07
 KALSHI_MAKER_RATE = 0.0175
+KALSHI_MAKER_FEE_SERIES = frozenset({"KXNCAAMBGAME"})
 KALSHI_CATEGORY_MULTIPLIER = {
     "crypto_15m": 1.0,
     "commodity_15m": 1.0,
@@ -110,9 +116,14 @@ KALSHI_CATEGORY_MULTIPLIER = {
     "general": 1.0,
 }
 
-#: Polymarket dynamic taker fee rates:
-#:   taker: C * rate * P * (1 - P)
-#:   maker: 0.0 (limit orders rest free; maker rebates conservatively modelled as 0)
+#: Polymarket taker fee rates, verified 2026-12-04 against docs.polymarket.com/trading/fees:
+#:   taker: C * rate * P * (1 - P), rounded to 5 decimals (min 0.00001 USDC)
+#:   maker: 0.0 always (maker rebates and taker-tier rebates -- 0% below $200k
+#:   30-day weighted volume -- are not modelled, which is conservative)
+#: BTC 5m/15m up/down = 0.05; ALL other crypto (incl. ETH up/down) = 0.01;
+#: sports 0.05; weather 0.01; geopolitics 0; other/general 0.05.
+#: This is the CURRENT schedule; older months in the data may have traded under
+#: a different (lower) schedule, so backtests on them are conservative on fees.
 POLYMARKET_TAKER_RATE = {
     "crypto_5m": 0.05,
     "sports": 0.05,
@@ -166,7 +177,8 @@ VENUES = {
         "round_fee_up_cent": True,
         "cost_model": (
             "Kalshi quadratic fee: ceil_cent(M * 0.07 * C * P * (1-P)) taker, "
-            "ceil_cent(M * 0.0175 * C * P * (1-P)) maker; exact 1c tick fills "
+            "ceil_cent(M * 0.0175 * C * P * (1-P)) maker only on maker-fee series "
+            "(KXNCAAMBGAME; 0 elsewhere); exact 1c tick fills "
             "from real yes_bid/yes_ask + adverse cent slippage; zero exit fee "
             "or spread when held to settlement"
         ),
@@ -183,7 +195,8 @@ VENUES = {
         "round_fee_up_cent": False,
         "cost_model": (
             "Polymarket dynamic taker fee: C * rate(cat) * P * (1-P) "
-            "(5% crypto_5m/sports, 1% weather/crypto_other), 0% maker; "
+            "(5% BTC 5m/15m up-down/sports/general, 1% other crypto incl. ETH "
+            "up-down/weather, 0% geopolitics), 0% maker, rounded to 5 decimals; "
             "exact 1c tick fills from trades bid/ask (or calibrated spread on "
             "prices) + adverse cent slippage; zero exit fee or spread at settlement"
         ),
@@ -196,6 +209,21 @@ def _ceil_cent(dollars: float) -> float:
     if dollars <= 0.0:
         return 0.0
     return math.ceil(dollars * 100.0 - 1e-12) / 100.0
+
+
+def kalshi_charges_maker_fee(series: str) -> bool:
+    """True if resting (maker) fills on this Kalshi series pay the 0.0175 fee."""
+    if series in KALSHI_MAKER_FEE_SERIES:
+        return True
+    return series not in KALSHI_SERIES_CATEGORY   # unknown series: assume yes
+
+
+def polymarket_taker_rate(series: str) -> float:
+    """Polymarket taker feeRate for `series` (see POLYMARKET_TAKER_RATE notes)."""
+    low = series.lower()
+    if "up-or-down" in low and not low.startswith("btc-"):
+        return POLYMARKET_TAKER_RATE["crypto_other"]   # only BTC 5m/15m carry 0.05
+    return POLYMARKET_TAKER_RATE.get(series_category("polymarket", series), 0.05)
 
 
 def fee_usd(
@@ -221,6 +249,8 @@ def fee_usd(
 
     p_var = price * (1.0 - price)
     if v == "kalshi":
+        if ex == "maker" and not kalshi_charges_maker_fee(series):
+            return 0.0
         base_rate = KALSHI_TAKER_RATE if ex == "taker" else KALSHI_MAKER_RATE
         m = KALSHI_CATEGORY_MULTIPLIER.get(cat, 1.0) * fee_mult
         raw = m * base_rate * contracts * p_var
@@ -228,8 +258,8 @@ def fee_usd(
     if v == "polymarket":
         if ex == "maker":
             return 0.0
-        rate = POLYMARKET_TAKER_RATE.get(cat, 0.05) * fee_mult
-        return rate * contracts * p_var
+        rate = polymarket_taker_rate(series) * fee_mult
+        return round(rate * contracts * p_var, 5)
     raise ValueError(f"unknown venue {venue!r}")
 
 
@@ -377,12 +407,47 @@ def exit_fill_price(
     )
 
 
-def volume_impact(contracts: float, bar_volume: float | None, impact_coeff: float = 0.05) -> float:
-    """Optional square-root market impact in dollars when order size is large vs bar volume."""
-    if bar_volume is None or not math.isfinite(bar_volume) or bar_volume <= 0.0 or contracts <= 0.0:
+#: Square-root impact coefficient in CENTS at 100% of the bar's traded volume.
+#: There is no order-book depth in the data, so a taker sweeping `Q` contracts
+#: against a bar that traded `V` is charged `IMPACT_CENTS * sqrt(Q / V)` cents
+#: beyond top of book (2c at 100%, ~0.9c at 20%, ~0.3c at 2%).
+DEFAULT_IMPACT_CENTS = 2.0
+
+
+def volume_impact(contracts: float, bar_volume: float | None,
+                  impact_cents: float = DEFAULT_IMPACT_CENTS) -> float:
+    """Square-root market impact in dollars for a taker order of `contracts`."""
+    if (impact_cents <= 0.0 or bar_volume is None or not math.isfinite(bar_volume)
+            or bar_volume <= 0.0 or contracts <= 0.0):
         return 0.0
-    frac = contracts / bar_volume
-    return impact_coeff * math.sqrt(frac) * 0.01  # 1c * coeff at 100% of bar volume
+    return float(impact_cents) * math.sqrt(contracts / float(bar_volume)) / 100.0
+
+
+def fit_contracts_to_cash(
+    venue: str,
+    series: str,
+    side: int,
+    yes_fill: float,
+    contracts: float,
+    available_cash: float,
+    execution: str = "taker",
+    fee_mult: float = 1.0,
+) -> float:
+    """Shrink `contracts` until collateral + exact entry fee fits `available_cash`."""
+    col = collateral_per_contract(side, yes_fill)
+    if col <= 0.0 or col >= 1.0:
+        return 0.0
+    prof = VENUES[venue.lower()]
+    step, min_c = prof["contract_step"], prof["min_contracts"]
+    c = math.floor(contracts / step + 1e-9) * step
+    for _ in range(4):
+        if c < min_c:
+            return 0.0
+        fee = fee_usd(venue, series, yes_fill, c, execution=execution, fee_mult=fee_mult)
+        if c * col + fee <= available_cash + 1e-9:
+            return round(c, 6)
+        c = math.floor(max(0.0, available_cash - fee) / col / step) * step
+    return round(c, 6) if c >= min_c else 0.0
 
 
 # --------------------------------------------------------------------------- #
