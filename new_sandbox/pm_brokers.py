@@ -1,0 +1,511 @@
+"""Prediction-market venue layer (Kalshi and Polymarket): fees, spreads, slippage,
+collateralized sizing, and binary contract settlement.
+
+Self-contained for prediction markets; does not modify `brokers.py`,
+`cfd_brokers.py`, or `futures_brokers.py`.
+
+All contract prices are expressed in YES / outcome0 dollars in (0.0, 1.0):
+  - side = +1  -> BUY YES (outcome0): collateral per contract = p_eff
+  - side = -1  -> BUY NO  (outcome1): collateral per contract = 1.0 - p_eff
+  - Payout at expiry = 1.0 if the held side wins, else 0.0 (zero exit fee/spread).
+  - Early exit crosses the opposite side of the book and pays exit fee + slippage.
+"""
+from __future__ import annotations
+
+import math
+import os
+
+
+# --------------------------------------------------------------------------- #
+# Venue & series classification
+# --------------------------------------------------------------------------- #
+
+KALSHI_SERIES_CATEGORY = {
+    # Crypto 15m up/down
+    "KXBTC15M": "crypto_15m",
+    "KXETH15M": "crypto_15m",
+    "KXSOL15M": "crypto_15m",
+    "KXXRP15M": "crypto_15m",
+    "KXDOGE15M": "crypto_15m",
+    # Commodity 15m up/down
+    "KXGOLD15M": "commodity_15m",
+    "KXSILVER15M": "commodity_15m",
+    # Crypto hourly/daily strikes
+    "KXBTCD": "crypto_daily",
+    "KXETHD": "crypto_daily",
+    # Equity indices
+    "KXINX": "index",
+    "KXINXU": "index",
+    "KXNASDAQ100": "index",
+    "KXNASDAQ100U": "index",
+    # Weather (daily high temp)
+    "KXHIGHNY": "weather",
+    "KXHIGHCHI": "weather",
+    "KXHIGHMIA": "weather",
+    "KXHIGHAUS": "weather",
+    "KXHIGHLAX": "weather",
+    "KXHIGHDEN": "weather",
+    "KXHIGHPHIL": "weather",
+    # Sports
+    "KXNCAAMBGAME": "sports",
+}
+
+POLYMARKET_SPORTS = frozenset({
+    "atp", "wta", "counter-strike", "dota-2", "league-of-legends", "valorant",
+})
+
+POLYMARKET_CRYPTO_SHORT = frozenset({
+    "btc-up-or-down-5m", "eth-up-or-down-5m",
+    "btc-up-or-down-15m", "eth-up-or-down-15m",
+})
+
+
+def series_category(venue: str, series: str) -> str:
+    """Classify a series into a fee/spread category."""
+    v = venue.lower()
+    if v == "kalshi":
+        if series in KALSHI_SERIES_CATEGORY:
+            return KALSHI_SERIES_CATEGORY[series]
+        up = series.upper()
+        if "HIGH" in up or "TEMP" in up or "RAIN" in up:
+            return "weather"
+        if "INX" in up or "NASDAQ" in up or "SPX" in up:
+            return "index"
+        if up.endswith("15M"):
+            return "crypto_15m"
+        if "GAME" in up or "NBA" in up or "NFL" in up or "MLB" in up:
+            return "sports"
+        return "general"
+    if v == "polymarket":
+        low = series.lower()
+        if low in POLYMARKET_CRYPTO_SHORT or "up-or-down" in low:
+            return "crypto_5m"
+        if low in POLYMARKET_SPORTS:
+            return "sports"
+        if "weather" in low:
+            return "weather"
+        if any(k in low for k in ("btc", "eth", "sol", "crypto")):
+            return "crypto_other"
+        return "general"
+    raise ValueError(f"unknown venue {venue!r}; expected 'kalshi' or 'polymarket'")
+
+
+# --------------------------------------------------------------------------- #
+# Fee schedules
+# --------------------------------------------------------------------------- #
+
+#: Kalshi quadratic fee rates:
+#:   taker: ceil_cent(M * 0.07 * C * P * (1 - P))
+#:   maker: ceil_cent(M * 0.0175 * C * P * (1 - P))
+#: Multiplier M defaults to 1.0 (override per category if needed).
+KALSHI_TAKER_RATE = 0.07
+KALSHI_MAKER_RATE = 0.0175
+KALSHI_CATEGORY_MULTIPLIER = {
+    "crypto_15m": 1.0,
+    "commodity_15m": 1.0,
+    "crypto_daily": 1.0,
+    "index": 1.0,
+    "weather": 1.0,
+    "sports": 1.0,
+    "general": 1.0,
+}
+
+#: Polymarket dynamic taker fee rates:
+#:   taker: C * rate * P * (1 - P)
+#:   maker: 0.0 (limit orders rest free; maker rebates conservatively modelled as 0)
+POLYMARKET_TAKER_RATE = {
+    "crypto_5m": 0.05,
+    "sports": 0.05,
+    "general": 0.05,
+    "crypto_other": 0.01,
+    "weather": 0.01,
+    "geopolitics": 0.00,
+}
+
+#: Default FULL bid-ask spread in dollars when real bid/ask is absent (e.g.
+#: Polymarket `prices` midpoint mode). Measured 2026-12-04 on `trades` tape:
+#: btc-up-or-down-5m 0.010, atp 0.010, counter-strike 0.010, weather 0.013.
+DEFAULT_SPREAD = {
+    "kalshi": {
+        "crypto_15m": 0.010,
+        "commodity_15m": 0.015,
+        "crypto_daily": 0.020,
+        "index": 0.020,
+        "weather": 0.030,
+        "sports": 0.020,
+        "general": 0.020,
+    },
+    "polymarket": {
+        "crypto_5m": 0.010,
+        "sports": 0.010,
+        "weather": 0.013,
+        "crypto_other": 0.015,
+        "general": 0.015,
+        "geopolitics": 0.015,
+    },
+}
+
+#: Default execution slippage per leg in dollars (on top of quoted half-spread).
+DEFAULT_SLIPPAGE = {
+    "kalshi": {"taker": 0.002, "maker": 0.0},
+    "polymarket": {"taker": 0.002, "maker": 0.0},
+}
+
+#: Venue profiles (mirroring `BROKERS` in `brokers.py`).
+VENUES = {
+    "kalshi": {
+        "name": "Kalshi",
+        "currency": "USD",
+        "tick_size": 0.01,
+        "min_contracts": 1.0,
+        "contract_step": 1.0,
+        "balance": float(os.environ.get("PM_BALANCE") or 1000.0),
+        "taker_rate": KALSHI_TAKER_RATE,
+        "maker_rate": KALSHI_MAKER_RATE,
+        "round_fee_up_cent": True,
+        "cost_model": (
+            "Kalshi quadratic fee: ceil_cent(M * 0.07 * C * P * (1-P)) taker, "
+            "ceil_cent(M * 0.0175 * C * P * (1-P)) maker; real yes_bid/yes_ask "
+            "quotes from 1m candles + 0.2c taker slippage per leg; zero exit fee "
+            "or spread when held to settlement"
+        ),
+    },
+    "polymarket": {
+        "name": "Polymarket",
+        "currency": "USDC",
+        "tick_size": 0.001,
+        "min_contracts": 1.0,
+        "contract_step": 0.01,
+        "balance": float(os.environ.get("PM_BALANCE") or 1000.0),
+        "taker_rates": dict(POLYMARKET_TAKER_RATE),
+        "maker_rate": 0.0,
+        "round_fee_up_cent": False,
+        "cost_model": (
+            "Polymarket dynamic taker fee: C * rate(cat) * P * (1-P) "
+            "(5% crypto_5m/sports, 1% weather/crypto_other), 0% maker; "
+            "minute bid/ask from trades tape (or calibrated 1.0-1.3c spread on "
+            "prices) + 0.2c taker slippage per leg; zero exit fee or spread at settlement"
+        ),
+    },
+}
+
+
+def _ceil_cent(dollars: float) -> float:
+    """Round a positive dollar fee up to the nearest cent (Kalshi rule)."""
+    if dollars <= 0.0:
+        return 0.0
+    return math.ceil(dollars * 100.0 - 1e-12) / 100.0
+
+
+def fee_usd(
+    venue: str,
+    series: str,
+    price: float,
+    contracts: float,
+    execution: str = "taker",
+    fee_mult: float = 1.0,
+) -> float:
+    """Trading fee in USD for one leg (entry or early exit) of `contracts` at `price`.
+
+    `price` is the YES price in (0, 1); P * (1 - P) is symmetric between YES and NO.
+    Settlement pays $0 fee (do not call this for expiry settlement).
+    """
+    if contracts <= 0.0 or price <= 0.0 or price >= 1.0 or fee_mult <= 0.0:
+        return 0.0
+    v = venue.lower()
+    cat = series_category(v, series)
+    ex = execution.lower()
+    if ex not in ("taker", "maker"):
+        raise ValueError(f"unknown execution mode {execution!r}; expected 'taker' or 'maker'")
+
+    p_var = price * (1.0 - price)
+    if v == "kalshi":
+        base_rate = KALSHI_TAKER_RATE if ex == "taker" else KALSHI_MAKER_RATE
+        m = KALSHI_CATEGORY_MULTIPLIER.get(cat, 1.0) * fee_mult
+        raw = m * base_rate * contracts * p_var
+        return _ceil_cent(raw)
+    if v == "polymarket":
+        if ex == "maker":
+            return 0.0
+        rate = POLYMARKET_TAKER_RATE.get(cat, 0.05) * fee_mult
+        return rate * contracts * p_var
+    raise ValueError(f"unknown venue {venue!r}")
+
+
+def fee_per_contract(
+    venue: str,
+    series: str,
+    price: float,
+    contracts: float = 100.0,
+    execution: str = "taker",
+    fee_mult: float = 1.0,
+) -> float:
+    """Effective fee per contract in USD for a reference order size."""
+    if contracts <= 0.0:
+        return 0.0
+    return fee_usd(venue, series, price, contracts, execution=execution, fee_mult=fee_mult) / contracts
+
+
+def default_half_spread(venue: str, series: str) -> float:
+    """Fallback half-spread in dollars when a bar lacks quoted bid/ask."""
+    v = venue.lower()
+    cat = series_category(v, series)
+    return 0.5 * DEFAULT_SPREAD[v].get(cat, 0.02)
+
+
+def default_slippage(venue: str, execution: str = "taker") -> float:
+    """Default per-leg execution slippage in dollars."""
+    return DEFAULT_SLIPPAGE[venue.lower()][execution.lower()]
+
+
+# --------------------------------------------------------------------------- #
+# Execution pricing (bid/ask + slippage + optional volume impact)
+# --------------------------------------------------------------------------- #
+
+def clamp_price(p: float, eps: float = 0.001) -> float:
+    """Keep an executable binary price strictly inside (0, 1)."""
+    return min(1.0 - eps, max(eps, float(p)))
+
+
+def entry_fill_price(
+    side: int,
+    mid: float,
+    bid: float | None,
+    ask: float | None,
+    venue: str,
+    series: str,
+    execution: str = "taker",
+    slippage: float | None = None,
+    extra_cost: float = 0.0,
+) -> tuple[float, float]:
+    """Return `(yes_fill_price, half_spread_plus_slip)` for entering `side` (+1 YES, -1 NO).
+
+    `yes_fill_price` is always in YES terms:
+      - Buying YES (+1) as taker pays `ask + slip + extra_cost`
+      - Buying NO  (-1) as taker sells YES at `bid - slip - extra_cost`
+        (so NO cost = `1 - yes_fill_price = (1 - bid) + slip + extra_cost`)
+      - Maker posts at `bid` (for +1) or `ask` (for -1) with zero spread crossing.
+    `half_spread_plus_slip` is the per-contract cost relative to `mid`.
+    """
+    hs = default_half_spread(venue, series)
+    b = bid if (bid is not None and math.isfinite(bid) and 0.0 < bid < 1.0) else clamp_price(mid - hs)
+    a = ask if (ask is not None and math.isfinite(ask) and 0.0 < ask < 1.0) else clamp_price(mid + hs)
+    if a < b:
+        b, a = min(b, a), max(b, a)
+    slip = default_slippage(venue, execution) if slippage is None else float(slippage)
+    total_extra = max(0.0, slip) + max(0.0, float(extra_cost))
+
+    if execution == "taker":
+        if side == 1:
+            fill = clamp_price(a + total_extra)
+            cost_vs_mid = max(0.0, fill - mid)
+        else:
+            fill = clamp_price(b - total_extra)
+            cost_vs_mid = max(0.0, mid - fill)
+    else:  # maker
+        if side == 1:
+            fill = clamp_price(b + total_extra)
+            cost_vs_mid = fill - mid  # negative means maker earned spread
+        else:
+            fill = clamp_price(a - total_extra)
+            cost_vs_mid = mid - fill
+    return fill, cost_vs_mid
+
+
+def exit_fill_price(
+    side: int,
+    mid: float,
+    bid: float | None,
+    ask: float | None,
+    venue: str,
+    series: str,
+    execution: str = "taker",
+    slippage: float | None = None,
+    extra_cost: float = 0.0,
+) -> tuple[float, float]:
+    """Return `(yes_exit_price, half_spread_plus_slip)` for an EARLY exit of `side`."""
+    # Exiting a +1 (long YES) position is selling YES (same direction as entering -1).
+    return entry_fill_price(
+        -side, mid, bid, ask, venue, series,
+        execution=execution, slippage=slippage, extra_cost=extra_cost,
+    )
+
+
+def volume_impact(contracts: float, bar_volume: float | None, impact_coeff: float = 0.05) -> float:
+    """Optional square-root market impact in dollars when order size is large vs bar volume."""
+    if bar_volume is None or not math.isfinite(bar_volume) or bar_volume <= 0.0 or contracts <= 0.0:
+        return 0.0
+    frac = contracts / bar_volume
+    return impact_coeff * math.sqrt(frac) * 0.01  # 1c * coeff at 100% of bar volume
+
+
+# --------------------------------------------------------------------------- #
+# Collateral & position sizing
+# --------------------------------------------------------------------------- #
+
+def collateral_per_contract(side: int, yes_fill: float) -> float:
+    """Cash locked per contract at entry (binary contract, 100% collateralized)."""
+    return yes_fill if side == 1 else (1.0 - yes_fill)
+
+
+def size_contracts(
+    venue: str,
+    series: str,
+    side: int,
+    yes_fill: float,
+    equity: float,
+    available_cash: float,
+    execution: str = "taker",
+    sizing: str = "risk_frac",
+    risk_fraction: float = 0.02,
+    fixed_contracts: float = 10.0,
+    max_collateral_frac: float = 0.25,
+    p_fair: float | None = None,
+    kelly_fraction: float = 0.25,
+    bar_volume: float | None = None,
+    max_volume_frac: float = 0.20,
+    fee_mult: float = 1.0,
+) -> float:
+    """Compute contract quantity respecting collateral, risk budget, and liquidity."""
+    if equity <= 0.0 or available_cash <= 0.0:
+        return 0.0
+    col = collateral_per_contract(side, yes_fill)
+    if col <= 0.0 or col >= 1.0:
+        return 0.0
+
+    # Approximate fee per contract for budget sizing
+    est_fee = fee_per_contract(venue, series, yes_fill, contracts=100.0,
+                               execution=execution, fee_mult=fee_mult)
+    unit_cash = col + est_fee
+    if unit_cash <= 0.0:
+        return 0.0
+
+    if sizing == "fixed_contracts":
+        raw_c = float(fixed_contracts)
+    elif sizing == "kelly":
+        if p_fair is None or not (0.0 < p_fair < 1.0):
+            return 0.0
+        # Win probability for our held side
+        p_win = p_fair if side == 1 else (1.0 - p_fair)
+        # Net odds: pay unit_cash to win (1 - unit_cash)
+        if unit_cash >= 1.0:
+            return 0.0
+        b = (1.0 - unit_cash) / unit_cash
+        f_star = (p_win * (b + 1.0) - 1.0) / b
+        if f_star <= 0.0:
+            return 0.0
+        budget = equity * min(max_collateral_frac, f_star * kelly_fraction)
+        raw_c = budget / unit_cash
+    else:  # "risk_frac" (default): max loss per trade = risk_fraction * equity
+        budget = equity * min(risk_fraction, max_collateral_frac)
+        raw_c = budget / unit_cash
+
+    # Cap by max_collateral_frac of equity and available cash
+    max_cash = min(available_cash, equity * max_collateral_frac)
+    raw_c = min(raw_c, max_cash / unit_cash)
+
+    # Optional liquidity cap against bar volume
+    if (max_volume_frac is not None and max_volume_frac > 0.0
+            and bar_volume is not None and math.isfinite(bar_volume) and bar_volume > 0.0):
+        raw_c = min(raw_c, bar_volume * max_volume_frac)
+
+    prof = VENUES[venue.lower()]
+    step = prof["contract_step"]
+    min_c = prof["min_contracts"]
+    contracts = math.floor(raw_c / step) * step
+    if contracts < min_c:
+        return 0.0
+
+    # Final exact fee check against available cash
+    exact_fee = fee_usd(venue, series, yes_fill, contracts, execution=execution, fee_mult=fee_mult)
+    if contracts * col + exact_fee > available_cash:
+        contracts = math.floor((available_cash - exact_fee) / col / step) * step
+        if contracts < min_c:
+            return 0.0
+    return round(contracts, 6)
+
+
+# --------------------------------------------------------------------------- #
+# Trade settlement
+# --------------------------------------------------------------------------- #
+
+def settle_pm_trade(
+    venue: str,
+    series: str,
+    side: int,
+    contracts: float,
+    entry_mid: float,
+    entry_fill: float,
+    exit_mid: float,
+    exit_fill: float,
+    held_to_expiry: bool,
+    execution: str = "taker",
+    exit_execution: str | None = None,
+    fee_mult: float = 1.0,
+) -> dict:
+    """Settle a closed or expired binary contract trade.
+
+    When `held_to_expiry=True`, `exit_mid` and `exit_fill` are the binary
+    settlement value in YES terms (`1.0` if YES won, `0.0` if NO won) and
+    no exit fee or exit spread is charged.
+    """
+    col = contracts * collateral_per_contract(side, entry_fill)
+    entry_fee = fee_usd(venue, series, entry_fill, contracts,
+                        execution=execution, fee_mult=fee_mult)
+    if held_to_expiry:
+        exit_fee = 0.0
+        # Mid-to-settlement gross vs actual fill-to-settlement
+        gross_mid_usd = side * (exit_mid - entry_mid) * contracts
+        spread_slip_usd = side * (entry_fill - entry_mid) * contracts
+    else:
+        ex_mode = exit_execution or execution
+        exit_fee = fee_usd(venue, series, exit_fill, contracts,
+                           execution=ex_mode, fee_mult=fee_mult)
+        gross_mid_usd = side * (exit_mid - entry_mid) * contracts
+        spread_slip_usd = (side * (entry_fill - entry_mid)
+                           + side * (exit_mid - exit_fill)) * contracts
+
+    gross_fill_usd = side * (exit_fill - entry_fill) * contracts
+    total_fee = entry_fee + exit_fee
+    net_usd = gross_fill_usd - total_fee
+    cash_risked = col + entry_fee
+    roi = net_usd / cash_risked if cash_risked > 0.0 else 0.0
+
+    return {
+        "contracts": contracts,
+        "collateral_usd": col,
+        "cash_risked_usd": cash_risked,
+        "gross_mid_usd": gross_mid_usd,
+        "gross_fill_usd": gross_fill_usd,
+        "spread_slip_usd": spread_slip_usd,
+        "entry_fee_usd": entry_fee,
+        "exit_fee_usd": exit_fee,
+        "total_fee_usd": total_fee,
+        "net_usd": net_usd,
+        "roi": roi,
+        "held_to_expiry": held_to_expiry,
+    }
+
+
+def cost_table(venue: str, series: str | None = None, contracts: float = 100.0) -> list[dict]:
+    """Summary of taker/maker fees and default spread across prices 0.05..0.95."""
+    v = venue.lower()
+    s = series or ("KXBTC15M" if v == "kalshi" else "btc-up-or-down-5m")
+    rows = []
+    hs = default_half_spread(v, s)
+    slip = default_slippage(v, "taker")
+    for p in (0.05, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90, 0.95):
+        tf = fee_usd(v, s, p, contracts, "taker")
+        mf = fee_usd(v, s, p, contracts, "maker")
+        rows.append({
+            "price": p,
+            "contracts": contracts,
+            "taker_fee_usd": tf,
+            "taker_fee_cents": 100.0 * tf / contracts,
+            "maker_fee_usd": mf,
+            "maker_fee_cents": 100.0 * mf / contracts,
+            "half_spread_cents": 100.0 * hs,
+            "slippage_cents": 100.0 * slip,
+            "total_entry_taker_cents": 100.0 * (tf / contracts + hs + slip),
+        })
+    return rows
