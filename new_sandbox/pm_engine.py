@@ -106,15 +106,20 @@ def discover_families(package_name: str | None = None) -> dict[str, PMFamily]:
 
 @dataclass
 class BacktestConfig:
-    balance: float = 1000.0
+    balance: float = float(os.environ.get("PM_BALANCE") or 100.0)
     execution: str = "taker"           # "taker" or "maker"
     exit_execution: str | None = None  # defaults to `execution`
-    sizing: str = "risk_frac"          # "risk_frac", "fixed_contracts", "kelly"
+    sizing: str = "volume_vol"         # "volume_vol", "vol_target", "volume", "risk_frac", "fixed_contracts", "kelly"
     risk_fraction: float = 0.02
+    target_vol: float = 0.03           # target per-trade equity std-dev (3% of equity)
+    ref_volume: float = 100.0          # bar volume reference for `volume_vol` liquidity scaling
+    volume_participation: float = 0.05 # fraction of bar volume for `volume` sizer
+    vol_lookback_trades: int = 25      # rolling closed-trade window for realized vol targeting
     fixed_contracts: float = 10.0
     max_collateral_frac: float = 0.25
     kelly_fraction: float = 0.25
     max_volume_frac: float = 0.20      # cap contracts to <= 20% of bar volume (when known)
+    require_volume: bool = True        # refuse to fill on 0-volume bars when volume is tracked
     fill_delay_bars: int = 1           # signal at bar i -> fills at bar i + fill_delay_bars
     maker_timeout_bars: int = 3        # bars a resting maker order waits to be touched
     slippage: float | None = None      # None = venue default
@@ -176,27 +181,33 @@ def _resolve_signal(
     if cfg.min_spread_filter is not None and math.isfinite(sp_now) and sp_now < cfg.min_spread_filter:
         return None
 
-    # Maker touch check: resting limit at signal bar's bid (+1) or ask (-1)
+    # Maker trade-through check: resting 1c limit at signal bar's bid (+1) or ask (-1)
+    # Must trade STRICTLY THROUGH our limit (low < limit for +1, high > limit for -1)
+    # to avoid phantom queue-priority fills.
     if cfg.execution == "maker":
-        limit_px = float(mkt.bid[sig.bar] if sig.side == 1 else mkt.ask[sig.bar])
-        if not (0.0 < limit_px < 1.0):
+        raw_lim = float(mkt.bid[sig.bar] if sig.side == 1 else mkt.ask[sig.bar])
+        if not (0.01 <= raw_lim <= 0.99):
             return None
+        limit_px = pmb.snap_cent(raw_lim, -sig.side)
         touched_idx = None
         end_scan = min(n, fill_idx + max(1, cfg.maker_timeout_bars))
         for j in range(fill_idx, end_scan):
             if mkt.ts[j] >= mkt.close_ts:
                 break
-            if sig.side == 1 and mkt.low[j] <= limit_px:
+            if sig.side == 1 and mkt.low[j] < limit_px - 1e-9:
                 touched_idx = j
                 break
-            if sig.side == -1 and mkt.high[j] >= limit_px:
+            if sig.side == -1 and mkt.high[j] > limit_px + 1e-9:
                 touched_idx = j
                 break
         if touched_idx is None:
             return None
         fill_idx = touched_idx
         entry_mid = float(mkt.mid[fill_idx])
-        entry_fill = pmb.clamp_price(limit_px + (cfg.extra_cost if sig.side == 1 else -cfg.extra_cost))
+        entry_fill = (pmb.snap_cent_strict(limit_px + sig.side * cfg.extra_cost, sig.side)
+                      if cfg.extra_cost > 0 else limit_px)
+        if entry_fill is None:
+            return None
     else:
         entry_mid = float(mkt.mid[fill_idx])
         entry_fill, _ = pmb.entry_fill_price(
@@ -210,9 +221,13 @@ def _resolve_signal(
             slippage=cfg.slippage,
             extra_cost=cfg.extra_cost,
         )
+        if entry_fill is None:
+            return None
 
     entry_ts = int(mkt.ts[fill_idx])
     bar_vol = float(mkt.volume[fill_idx]) if math.isfinite(mkt.volume[fill_idx]) else None
+    if cfg.require_volume and bar_vol is not None and bar_vol <= 0.0:
+        return None
 
     # Determine exit (early exit vs hold to expiry)
     exit_idx = None
@@ -263,7 +278,18 @@ def _resolve_signal(
             slippage=cfg.slippage,
             extra_cost=cfg.extra_cost,
         )
-        held_to_expiry = False
+        if exit_fill is None:
+            # Book empty on exit side -> forced to hold to settlement
+            if mkt.outcome is None:
+                return None
+            exit_ts = int(mkt.close_ts)
+            settle_px = float(mkt.outcome)
+            exit_mid = settle_px
+            exit_fill = settle_px
+            held_to_expiry = True
+            exit_reason = "expiry_empty_book"
+        else:
+            held_to_expiry = False
     else:
         if mkt.outcome is None:
             return None  # cannot settle unresolved contract at expiry
@@ -317,14 +343,20 @@ def _simulate_portfolio(
     peak_eq = cash
     max_dd = 0.0
     daily_pnl: dict[int, float] = {}
+    recent_eq_rets: list[float] = []   # rolling per-trade equity returns for realized vol targeting
 
     def _release_up_to(ts: int):
         nonlocal cash, locked, peak_eq, max_dd
         while open_heap and open_heap[0][0] <= ts:
             ex_ts, _, rec, cash_back, col_rel = heapq.heappop(open_heap)
+            prev_eq = cash + locked
             locked -= col_rel
             cash += cash_back
             eq = cash + locked
+            if prev_eq > 0.0:
+                recent_eq_rets.append(rec["net_usd"] / prev_eq)
+                if len(recent_eq_rets) > max(5, cfg.vol_lookback_trades):
+                    del recent_eq_rets[0]
             if eq > peak_eq:
                 peak_eq = eq
             if peak_eq > 0.0:
@@ -338,6 +370,11 @@ def _simulate_portfolio(
     for c in ordered:
         _release_up_to(c.entry_ts)
         equity = cash + locked
+        if len(recent_eq_rets) >= 8 and cfg.target_vol > 0.0:
+            realized_std = float(np.std(recent_eq_rets, ddof=1))
+            vol_ratio = realized_std / cfg.target_vol if realized_std > 1e-9 else 1.0
+        else:
+            vol_ratio = 1.0
         contracts = pmb.size_contracts(
             venue=c.venue,
             series=c.series,
@@ -348,6 +385,10 @@ def _simulate_portfolio(
             execution=cfg.execution,
             sizing=cfg.sizing,
             risk_fraction=cfg.risk_fraction,
+            target_vol=cfg.target_vol,
+            ref_volume=cfg.ref_volume,
+            volume_participation=cfg.volume_participation,
+            realized_vol_ratio=vol_ratio,
             fixed_contracts=cfg.fixed_contracts,
             max_collateral_frac=cfg.max_collateral_frac,
             p_fair=c.p_fair,
@@ -437,6 +478,8 @@ def summarize_trades(
             "t_stat": 0.0,
             "sharpe": 0.0,
             "avg_entry_price": 0.0,
+            "avg_entry_cents": 0.0,
+            "avg_contracts": 0.0,
             "avg_hold_min": 0.0,
             "held_to_expiry_pct": 0.0,
             "brier_score": None,
@@ -509,6 +552,8 @@ def summarize_trades(
         "t_stat": round(t_stat, 3),
         "sharpe": round(sharpe, 3),
         "avg_entry_price": round(avg_entry, 4),
+        "avg_entry_cents": round(avg_entry * 100.0, 1),
+        "avg_contracts": round(float(np.mean([t["contracts"] for t in trades])), 2),
         "avg_hold_min": round(avg_hold, 2),
         "held_to_expiry_pct": round(hte_pct, 1),
         "brier_score": brier,
@@ -617,10 +662,11 @@ def run_backtest(
                     venue=c.venue, series=c.series, ticker=c.ticker, event=c.event,
                     side=c.side, entry_ts=c.entry_ts, exit_ts=c.exit_ts,
                     entry_mid=c.entry_mid,
-                    entry_fill=pmb.clamp_price(c.entry_fill + c.side * (extra_cents / 100.0)),
+                    entry_fill=(pmb.snap_cent(c.entry_fill + c.side * (extra_cents / 100.0), c.side)
+                                if extra_cents > 0 else c.entry_fill),
                     exit_mid=c.exit_mid,
-                    exit_fill=(c.exit_fill if c.held_to_expiry
-                               else pmb.clamp_price(c.exit_fill - c.side * (extra_cents / 100.0))),
+                    exit_fill=(c.exit_fill if c.held_to_expiry or extra_cents == 0
+                               else pmb.snap_cent(c.exit_fill - c.side * (extra_cents / 100.0), -c.side)),
                     held_to_expiry=c.held_to_expiry, outcome=c.outcome,
                     bar_volume=c.bar_volume, p_fair=c.p_fair, tag=c.tag,
                     exit_reason=c.exit_reason,
@@ -666,6 +712,44 @@ def _auto_split_date(venue: str, series: str, source: str = "prices") -> str | N
     return f"{valid[idx]}-01"
 
 
+def _eval_units(
+    family: PMFamily,
+    units: list,
+    params: dict[str, Any],
+    cfg: BacktestConfig,
+) -> dict:
+    """Evaluate `family` on preloaded IS `units` without re-reading Parquet."""
+    merged = {**family.defaults, **params}
+    candidates: list[_CandidateTrade] = []
+    if family.scope == "event":
+        for ev in units:
+            sigs = family.generate(ev, merged) or []
+            per_mkt_count: dict[int, int] = {}
+            for sig in sigs:
+                mi = sig.market_idx
+                if mi < 0 or mi >= len(ev.markets):
+                    continue
+                if per_mkt_count.get(mi, 0) >= cfg.max_trades_per_market:
+                    continue
+                cand = _resolve_signal(ev.markets[mi], sig, cfg)
+                if cand is not None:
+                    candidates.append(cand)
+                    per_mkt_count[mi] = per_mkt_count.get(mi, 0) + 1
+    else:
+        for mkt in units:
+            sigs = family.generate(mkt, merged) or []
+            taken = 0
+            for sig in sigs:
+                if taken >= cfg.max_trades_per_market:
+                    break
+                cand = _resolve_signal(mkt, sig, cfg)
+                if cand is not None:
+                    candidates.append(cand)
+                    taken += 1
+    _, summary = _simulate_portfolio(candidates, cfg)
+    return summary
+
+
 def run_simplesplit(
     family: PMFamily,
     venue: str,
@@ -681,18 +765,33 @@ def run_simplesplit(
         raise SystemExit(f"not enough valid months for simple split on {venue}/{series}")
 
     grid = _expand_grid(family)
+
+    # Load IS units once so grid search does not re-read Parquet N times
+    if family.scope == "event":
+        is_units = list(pmd.iter_events(
+            venue, series, end=split, source=cfg.source,
+            min_bars=cfg.min_bars, resolved_only=True, bar_seconds=cfg.bar_seconds,
+        ))
+    else:
+        is_units = list(pmd.iter_markets(
+            venue, series, end=split, source=cfg.source,
+            min_bars=cfg.min_bars, resolved_only=True, bar_seconds=cfg.bar_seconds,
+        ))
+
     best_params = None
-    best_is = None
+    best_is_sum = None
     best_score = -1e9
 
     for params in grid:
-        res_is = run_backtest(family, venue, series, params=params, cfg=cfg, end=split)
-        s = res_is["summary"]
+        s = _eval_units(family, is_units, params, cfg)
         score = s["t_stat"] if s["trades"] >= min_is_trades else -1e6 + s["trades"]
         if score > best_score:
             best_score = score
             best_params = params
-            best_is = res_is
+            best_is_sum = s
+
+    # Release IS memory before streaming OOS
+    del is_units
 
     res_oos = run_backtest(
         family, venue, series, params=best_params, cfg=cfg, start=split, cost_sweep=True
@@ -704,7 +803,7 @@ def run_simplesplit(
         "split_date": split,
         "grid_size": len(grid),
         "best_params": best_params,
-        "in_sample": best_is["summary"] if best_is else {},
+        "in_sample": best_is_sum or {},
         "out_of_sample": res_oos["summary"],
         "oos_cost_sweep": res_oos.get("cost_sweep", []),
     }
@@ -713,6 +812,48 @@ def run_simplesplit(
 # --------------------------------------------------------------------------- #
 # CLI
 # --------------------------------------------------------------------------- #
+
+def default_workers(frac: float = 0.75) -> int:
+    """Default worker count: 75% of logical CPUs (at least 1)."""
+    env_w = os.environ.get("PM_WORKERS")
+    if env_w:
+        return max(1, int(env_w))
+    cpus = os.cpu_count() or 4
+    return max(1, int(cpus * frac))
+
+
+def _batch_worker(job: tuple) -> dict:
+    venue, series, split_date, source, execution, sname, cfg_dict, min_is = job
+    fams = discover_families()
+    cfg = BacktestConfig(**{**cfg_dict, "execution": execution, "source": source})
+    res = run_simplesplit(fams[sname], venue, series, cfg=cfg, split_date=split_date, min_is_trades=min_is)
+    res["execution"] = execution
+    res["source"] = source
+    return res
+
+
+def run_batch_simplesplit(
+    jobs: list[tuple[str, str, str | None, str, str, str]],
+    cfg: BacktestConfig | None = None,
+    min_is_trades: int = 15,
+    workers: int | None = None,
+) -> list[dict]:
+    """Run multiple `(venue, series, split_date, source, execution, strategy)`
+    simplesplits in parallel using `workers` processes (default 75% CPU cores).
+    """
+    from concurrent.futures import ProcessPoolExecutor  # noqa: PLC0415
+
+    cfg = cfg or BacktestConfig()
+    w = max(1, int(workers)) if workers is not None else default_workers(0.75)
+    payloads = [
+        (v, s, sp, src, ex, st, dict(cfg.__dict__), min_is_trades)
+        for (v, s, sp, src, ex, st) in jobs
+    ]
+    if w == 1 or len(payloads) <= 1:
+        return [_batch_worker(p) for p in payloads]
+    with ProcessPoolExecutor(max_workers=w) as pool:
+        return list(pool.map(_batch_worker, payloads))
+
 
 def _print_coverage(venue: str, series_arg: str | None, source: str):
     venues = ["kalshi", "polymarket"] if venue == "all" else [venue]
@@ -806,9 +947,13 @@ def main(argv: list[str] | None = None):
         p.add_argument("--params", default=None, help="JSON dict of strategy parameter overrides")
         p.add_argument("--execution", default="taker", choices=["taker", "maker"])
         p.add_argument("--source", default="prices", choices=["prices", "trades"])
-        p.add_argument("--balance", type=float, default=1000.0)
-        p.add_argument("--sizing", default="risk_frac", choices=["risk_frac", "fixed_contracts", "kelly"])
+        p.add_argument("--balance", type=float, default=100.0)
+        p.add_argument("--sizing", default="volume_vol",
+                       choices=["volume_vol", "vol_target", "volume", "risk_frac", "fixed_contracts", "kelly"])
         p.add_argument("--risk", type=float, default=0.02)
+        p.add_argument("--target-vol", type=float, default=0.03, help="Per-trade target equity std-dev (default 0.03)")
+        p.add_argument("--ref-volume", type=float, default=100.0, help="Reference bar volume for volume_vol sizer")
+        p.add_argument("--vol-part", type=float, default=0.05, help="Participation rate for pure volume sizer")
         p.add_argument("--contracts", type=float, default=10.0)
         p.add_argument("--fill-delay", type=int, default=1)
         p.add_argument("--max-spread", type=float, default=None, help="Max quoted spread in dollars (e.g. 0.05)")
@@ -851,6 +996,9 @@ def main(argv: list[str] | None = None):
         execution=args.execution,
         sizing=args.sizing,
         risk_fraction=args.risk,
+        target_vol=args.target_vol,
+        ref_volume=args.ref_volume,
+        volume_participation=args.vol_part,
         fixed_contracts=args.contracts,
         fill_delay_bars=args.fill_delay,
         max_spread_filter=args.max_spread,

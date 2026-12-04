@@ -145,10 +145,11 @@ DEFAULT_SPREAD = {
     },
 }
 
-#: Default execution slippage per leg in dollars (on top of quoted half-spread).
+#: Default execution slippage per leg in dollars (on top of quoted spread).
+#: With 1-cent tick rounding, 0.005 rounds conservatively to +1c adverse on exact-cent quotes.
 DEFAULT_SLIPPAGE = {
-    "kalshi": {"taker": 0.002, "maker": 0.0},
-    "polymarket": {"taker": 0.002, "maker": 0.0},
+    "kalshi": {"taker": 0.005, "maker": 0.0},
+    "polymarket": {"taker": 0.005, "maker": 0.0},
 }
 
 #: Venue profiles (mirroring `BROKERS` in `brokers.py`).
@@ -159,32 +160,32 @@ VENUES = {
         "tick_size": 0.01,
         "min_contracts": 1.0,
         "contract_step": 1.0,
-        "balance": float(os.environ.get("PM_BALANCE") or 1000.0),
+        "balance": float(os.environ.get("PM_BALANCE") or 100.0),
         "taker_rate": KALSHI_TAKER_RATE,
         "maker_rate": KALSHI_MAKER_RATE,
         "round_fee_up_cent": True,
         "cost_model": (
             "Kalshi quadratic fee: ceil_cent(M * 0.07 * C * P * (1-P)) taker, "
-            "ceil_cent(M * 0.0175 * C * P * (1-P)) maker; real yes_bid/yes_ask "
-            "quotes from 1m candles + 0.2c taker slippage per leg; zero exit fee "
+            "ceil_cent(M * 0.0175 * C * P * (1-P)) maker; exact 1c tick fills "
+            "from real yes_bid/yes_ask + adverse cent slippage; zero exit fee "
             "or spread when held to settlement"
         ),
     },
     "polymarket": {
         "name": "Polymarket",
         "currency": "USDC",
-        "tick_size": 0.001,
+        "tick_size": 0.01,
         "min_contracts": 1.0,
         "contract_step": 0.01,
-        "balance": float(os.environ.get("PM_BALANCE") or 1000.0),
+        "balance": float(os.environ.get("PM_BALANCE") or 100.0),
         "taker_rates": dict(POLYMARKET_TAKER_RATE),
         "maker_rate": 0.0,
         "round_fee_up_cent": False,
         "cost_model": (
             "Polymarket dynamic taker fee: C * rate(cat) * P * (1-P) "
             "(5% crypto_5m/sports, 1% weather/crypto_other), 0% maker; "
-            "minute bid/ask from trades tape (or calibrated 1.0-1.3c spread on "
-            "prices) + 0.2c taker slippage per leg; zero exit fee or spread at settlement"
+            "exact 1c tick fills from trades bid/ask (or calibrated spread on "
+            "prices) + adverse cent slippage; zero exit fee or spread at settlement"
         ),
     },
 }
@@ -262,9 +263,41 @@ def default_slippage(venue: str, execution: str = "taker") -> float:
 # Execution pricing (bid/ask + slippage + optional volume impact)
 # --------------------------------------------------------------------------- #
 
-def clamp_price(p: float, eps: float = 0.001) -> float:
-    """Keep an executable binary price strictly inside (0, 1)."""
+def clamp_price(p: float, eps: float = 0.01) -> float:
+    """Keep an executable binary price strictly inside [0.01, 0.99] (1-cent grid)."""
     return min(1.0 - eps, max(eps, float(p)))
+
+
+def snap_cent(p: float, side: int) -> float:
+    """Snap a YES price conservatively to the 1-cent tick grid [0.01, 0.99].
+
+    Buying YES (side=+1) rounds UP to the next cent; selling YES / buying NO
+    (side=-1) rounds DOWN to the previous cent.
+    """
+    if side == 1:
+        cents = math.ceil(float(p) * 100.0 - 1e-12)
+    else:
+        cents = math.floor(float(p) * 100.0 + 1e-12)
+    return min(99, max(1, cents)) / 100.0
+
+
+def snap_cent_strict(p: float, side: int) -> float | None:
+    """Snap a YES price conservatively to [0.01, 0.99], returning None if unfillable.
+
+    Unlike `snap_cent`, this NEVER clamps an empty book (`ask >= 1.0` when buying
+    YES, or `bid <= 0.0` when buying NO) into a phantom 99c/1c fill.
+    """
+    if not math.isfinite(p):
+        return None
+    if side == 1:
+        cents = math.ceil(float(p) * 100.0 - 1e-12)
+        if cents >= 100 or cents < 1:
+            return None
+        return cents / 100.0
+    cents = math.floor(float(p) * 100.0 + 1e-12)
+    if cents <= 0 or cents > 99:
+        return None
+    return cents / 100.0
 
 
 def entry_fill_price(
@@ -277,19 +310,20 @@ def entry_fill_price(
     execution: str = "taker",
     slippage: float | None = None,
     extra_cost: float = 0.0,
-) -> tuple[float, float]:
+) -> tuple[float | None, float]:
     """Return `(yes_fill_price, half_spread_plus_slip)` for entering `side` (+1 YES, -1 NO).
 
-    `yes_fill_price` is always in YES terms:
-      - Buying YES (+1) as taker pays `ask + slip + extra_cost`
-      - Buying NO  (-1) as taker sells YES at `bid - slip - extra_cost`
-        (so NO cost = `1 - yes_fill_price = (1 - bid) + slip + extra_cost`)
-      - Maker posts at `bid` (for +1) or `ask` (for -1) with zero spread crossing.
-    `half_spread_plus_slip` is the per-contract cost relative to `mid`.
+    All executable fills are snapped conservatively to 1-cent ticks (`0.01..0.99`):
+      - Buying YES (+1) as taker pays `ceil_cent(ask + slip + extra_cost)`
+      - Buying NO  (-1) as taker sells YES at `floor_cent(bid - slip - extra_cost)`
+      - Returns `(None, 0.0)` if the book is empty on our side (`ask >= 1.0` for
+        +1 or `bid <= 0.0` for -1, or after adding slippage).
     """
     hs = default_half_spread(venue, series)
-    b = bid if (bid is not None and math.isfinite(bid) and 0.0 < bid < 1.0) else clamp_price(mid - hs)
-    a = ask if (ask is not None and math.isfinite(ask) and 0.0 < ask < 1.0) else clamp_price(mid + hs)
+    has_b = bid is not None and math.isfinite(bid)
+    has_a = ask is not None and math.isfinite(ask)
+    b = float(bid) if has_b else clamp_price(mid - hs)
+    a = float(ask) if has_a else clamp_price(mid + hs)
     if a < b:
         b, a = min(b, a), max(b, a)
     slip = default_slippage(venue, execution) if slippage is None else float(slippage)
@@ -297,17 +331,29 @@ def entry_fill_price(
 
     if execution == "taker":
         if side == 1:
-            fill = clamp_price(a + total_extra)
+            if a >= 1.0 - 1e-9:
+                return None, 0.0
+            fill = snap_cent_strict(a + total_extra, 1)
+            if fill is None:
+                return None, 0.0
             cost_vs_mid = max(0.0, fill - mid)
         else:
-            fill = clamp_price(b - total_extra)
+            if b <= 1e-9:
+                return None, 0.0
+            fill = snap_cent_strict(b - total_extra, -1)
+            if fill is None:
+                return None, 0.0
             cost_vs_mid = max(0.0, mid - fill)
     else:  # maker
         if side == 1:
-            fill = clamp_price(b + total_extra)
-            cost_vs_mid = fill - mid  # negative means maker earned spread
+            fill = snap_cent_strict(b + total_extra, -1)
+            if fill is None:
+                return None, 0.0
+            cost_vs_mid = fill - mid
         else:
-            fill = clamp_price(a - total_extra)
+            fill = snap_cent_strict(a - total_extra, 1)
+            if fill is None:
+                return None, 0.0
             cost_vs_mid = mid - fill
     return fill, cost_vs_mid
 
@@ -348,6 +394,12 @@ def collateral_per_contract(side: int, yes_fill: float) -> float:
     return yes_fill if side == 1 else (1.0 - yes_fill)
 
 
+def bernoulli_std(yes_price: float) -> float:
+    """Per-contract binary settlement standard deviation `sqrt(p * (1 - p))`."""
+    p = min(0.99, max(0.01, float(yes_price)))
+    return math.sqrt(p * (1.0 - p))
+
+
 def size_contracts(
     venue: str,
     series: str,
@@ -356,8 +408,12 @@ def size_contracts(
     equity: float,
     available_cash: float,
     execution: str = "taker",
-    sizing: str = "risk_frac",
+    sizing: str = "volume_vol",
     risk_fraction: float = 0.02,
+    target_vol: float = 0.03,
+    ref_volume: float = 100.0,
+    volume_participation: float = 0.05,
+    realized_vol_ratio: float = 1.0,
     fixed_contracts: float = 10.0,
     max_collateral_frac: float = 0.25,
     p_fair: float | None = None,
@@ -366,7 +422,19 @@ def size_contracts(
     max_volume_frac: float = 0.20,
     fee_mult: float = 1.0,
 ) -> float:
-    """Compute contract quantity respecting collateral, risk budget, and liquidity."""
+    """Compute contract quantity respecting volatility target, volume liquidity, and collateral.
+
+    Sizing modes:
+      - `vol_target`: targets constant per-trade std-dev `target_vol * equity`
+        using binary contract std `sqrt(p*(1-p))`, throttled by `realized_vol_ratio`.
+      - `volume_vol`: volatility-targeted base size scaled by live liquidity
+        `clip(sqrt(bar_volume / ref_volume), 0.25, 1.5)` and capped by `max_volume_frac`.
+      - `volume`: direct volume-participation sizer (`bar_volume * volume_participation`),
+        bounded by `max_collateral_frac` and available cash.
+      - `risk_frac`: fixed fraction of equity as max loss (`risk_fraction * equity / unit_cash`).
+      - `kelly`: fractional Kelly when strategy supplies `p_fair`.
+      - `fixed_contracts`: constant contract count.
+    """
     if equity <= 0.0 or available_cash <= 0.0:
         return 0.0
     col = collateral_per_contract(side, yes_fill)
@@ -380,14 +448,36 @@ def size_contracts(
     if unit_cash <= 0.0:
         return 0.0
 
+    has_vol = bar_volume is not None and math.isfinite(bar_volume)
+    # Reject 0-volume bars when volume is tracked
+    if max_volume_frac is not None and max_volume_frac > 0.0 and has_vol and bar_volume <= 0.0:
+        return 0.0
+
+    # Portfolio realized-vol throttle: never scale UP past 1.25x, scale DOWN smoothly in high vol
+    vol_throttle = 1.0 / max(0.8, min(3.0, float(realized_vol_ratio)))
+
     if sizing == "fixed_contracts":
         raw_c = float(fixed_contracts)
+    elif sizing == "vol_target":
+        sigma_c = bernoulli_std(yes_fill)
+        raw_c = (equity * float(target_vol) * vol_throttle) / sigma_c
+    elif sizing == "volume_vol":
+        sigma_c = bernoulli_std(yes_fill)
+        base_c = (equity * float(target_vol) * vol_throttle) / sigma_c
+        if has_vol and ref_volume > 0.0:
+            liq_scale = min(1.5, max(0.25, math.sqrt(float(bar_volume) / float(ref_volume))))
+        else:
+            liq_scale = 1.0
+        raw_c = base_c * liq_scale
+    elif sizing == "volume":
+        if has_vol:
+            raw_c = float(bar_volume) * float(volume_participation)
+        else:
+            raw_c = (equity * float(target_vol)) / bernoulli_std(yes_fill)
     elif sizing == "kelly":
         if p_fair is None or not (0.0 < p_fair < 1.0):
             return 0.0
-        # Win probability for our held side
         p_win = p_fair if side == 1 else (1.0 - p_fair)
-        # Net odds: pay unit_cash to win (1 - unit_cash)
         if unit_cash >= 1.0:
             return 0.0
         b = (1.0 - unit_cash) / unit_cash
@@ -396,7 +486,7 @@ def size_contracts(
             return 0.0
         budget = equity * min(max_collateral_frac, f_star * kelly_fraction)
         raw_c = budget / unit_cash
-    else:  # "risk_frac" (default): max loss per trade = risk_fraction * equity
+    else:  # "risk_frac"
         budget = equity * min(risk_fraction, max_collateral_frac)
         raw_c = budget / unit_cash
 
@@ -404,10 +494,9 @@ def size_contracts(
     max_cash = min(available_cash, equity * max_collateral_frac)
     raw_c = min(raw_c, max_cash / unit_cash)
 
-    # Optional liquidity cap against bar volume
-    if (max_volume_frac is not None and max_volume_frac > 0.0
-            and bar_volume is not None and math.isfinite(bar_volume) and bar_volume > 0.0):
-        raw_c = min(raw_c, bar_volume * max_volume_frac)
+    # Hard liquidity participation cap against bar volume
+    if max_volume_frac is not None and max_volume_frac > 0.0 and has_vol:
+        raw_c = min(raw_c, float(bar_volume) * max_volume_frac)
 
     prof = VENUES[venue.lower()]
     step = prof["contract_step"]

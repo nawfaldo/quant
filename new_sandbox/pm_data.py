@@ -355,11 +355,12 @@ def _iter_kalshi_file(
         m_arr = m_slice[valid]
         b_arr = bid_s[a_i:b_i][valid]
         a_arr = ask_s[a_i:b_i][valid]
-        # Fill missing bid/ask with mid +/- default half-spread
-        b_arr = np.where(np.isfinite(b_arr) & (b_arr > 0.0) & (b_arr < 1.0),
-                         b_arr, np.clip(m_arr - hs, 0.001, 0.999))
-        a_arr = np.where(np.isfinite(a_arr) & (a_arr > 0.0) & (a_arr < 1.0),
-                         a_arr, np.clip(m_arr + hs, 0.001, 0.999))
+        # Preserve real 0.00 / 1.00 empty-book quotes so the engine knows a side
+        # is unfillable; only substitute default half-spread when bid/ask is NaN.
+        b_arr = np.where(np.isfinite(b_arr) & (b_arr >= 0.0) & (b_arr <= 1.0),
+                         b_arr, np.clip(m_arr - hs, 0.01, 0.99))
+        a_arr = np.where(np.isfinite(a_arr) & (a_arr >= 0.0) & (a_arr <= 1.0),
+                         a_arr, np.clip(m_arr + hs, 0.01, 0.99))
 
         c_arr = pc_s[a_i:b_i][valid]
         c_arr = np.where(np.isfinite(c_arr), c_arr, m_arr)

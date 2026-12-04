@@ -1,5 +1,6 @@
-"""Favorite-Longshot Bias (FLB): buy high-probability favorites (or fade
-extreme longshots) near expiry and hold to settlement.
+"""Favorite-Longshot Bias (FLB): buy liquid high-probability favorites (or fade
+overpriced longshots) within a time-to-expiry window, capped below `p_max` so
+we never buy 99c for sub-cent upside, and hold to settlement.
 """
 from __future__ import annotations
 
@@ -10,10 +11,13 @@ from new_sandbox.pm_engine import PMFamily, PMSignal
 
 
 def generate(market: Market, params: dict) -> list[PMSignal]:
-    p_high = float(params["p_high"])          # buy YES when mid >= p_high
-    p_low = 1.0 - p_high                      # buy NO  when mid <= p_low
-    max_tte = float(params["max_tte_sec"])    # only enter within max_tte_sec of close
-    min_tte = float(params["min_tte_sec"])    # leave room for fill_delay_bars
+    p_high = float(params["p_high"])
+    p_max = float(params["p_max"])
+    p_low = 1.0 - p_high
+    p_min = 1.0 - p_max
+    max_spread = float(params["max_spread_cents"]) / 100.0
+    max_tte = float(params["max_tte_sec"])
+    min_tte = float(params["min_tte_sec"])
 
     in_win = (market.tte <= max_tte) & (market.tte >= min_tte)
     idxs = np.flatnonzero(in_win)
@@ -21,11 +25,14 @@ def generate(market: Market, params: dict) -> list[PMSignal]:
         return []
 
     for i in idxs:
-        p = float(market.mid[i])
-        if p >= p_high and p < 0.99:
-            return [PMSignal(bar=int(i), side=1, tag="flb_yes")]
-        if p <= p_low and p > 0.01:
-            return [PMSignal(bar=int(i), side=-1, tag="flb_no")]
+        ii = int(i)
+        if (market.ask[ii] - market.bid[ii]) > max_spread:
+            continue
+        p = float(market.mid[ii])
+        if p_high <= p <= p_max:
+            return [PMSignal(bar=ii, side=1, tag="flb_yes")]
+        if p_min <= p <= p_low:
+            return [PMSignal(bar=ii, side=-1, tag="flb_no")]
     return []
 
 
@@ -34,10 +41,16 @@ FAMILY = PMFamily(
     group="structural",
     scope="market",
     generate=generate,
-    defaults={"p_high": 0.80, "max_tte_sec": 600.0, "min_tte_sec": 120.0},
-    grid={
-        "p_high": (0.70, 0.75, 0.80, 0.85, 0.90),
-        "max_tte_sec": (300.0, 600.0, 1800.0),
+    defaults={
+        "p_high": 0.80,
+        "p_max": 0.95,
+        "max_spread_cents": 5,
+        "max_tte_sec": 600.0,
+        "min_tte_sec": 120.0,
     },
-    description="Favorite-longshot bias: buy favorite / fade longshot near expiry, hold to settlement",
+    grid={
+        "p_high": (0.75, 0.82, 0.88),
+        "max_tte_sec": (300.0, 900.0, 1800.0),
+    },
+    description="Spread-filtered favorite-longshot bias (capped <=95c), held to settlement",
 )
