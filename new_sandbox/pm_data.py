@@ -18,6 +18,8 @@ import platform
 
 platform._wmi = None
 
+import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterator
@@ -29,9 +31,35 @@ import pyarrow.parquet as pq
 
 from new_sandbox.pm_brokers import default_half_spread, series_category
 
-PARQUET_DIR = Path(__file__).resolve().parent.parent / "data" / "parquet"
+#: Root of the prediction-market Parquet store. Override with `PM_DATA_DIR`
+#: (the directory that contains `kalshi/` and `polymarket/`).
+PARQUET_DIR = (Path(os.environ["PM_DATA_DIR"]) if os.environ.get("PM_DATA_DIR")
+               else Path(__file__).resolve().parent.parent / "data" / "parquet")
 KALSHI_DIR = PARQUET_DIR / "kalshi"
 POLYMARKET_DIR = PARQUET_DIR / "polymarket"
+
+#: Polymarket short-window up/down series: `<asset>-up-or-down-<N>m`. The raw
+#: `end` column is the trading cutoff (~54 s AFTER the price window closes), so
+#: by then the outcome is already known. The true decision deadline is
+#: `start + N minutes`.
+_PM_WINDOW_RE = re.compile(r"-(\d+)m$")
+
+
+def polymarket_window_seconds(series: str) -> int | None:
+    """Price-window length in seconds for Polymarket up/down series, else None."""
+    m = _PM_WINDOW_RE.search(series.lower())
+    if m and "up-or-down" in series.lower():
+        return int(m.group(1)) * 60
+    return None
+
+
+def _polymarket_close_ts(series: str, start_ts: int, end_ts: int) -> int:
+    """Effective close (last moment the outcome is still unknown) for a Polymarket market."""
+    win = polymarket_window_seconds(series)
+    if win is not None and start_ts > 0:
+        window_end = start_ts + win
+        return min(window_end, end_ts) if end_ts > 0 else window_end
+    return end_ts
 
 
 # --------------------------------------------------------------------------- #
@@ -143,12 +171,58 @@ def _parse_ts_seconds(col: pa.Array | pa.ChunkedArray) -> np.ndarray:
     return pc.fill_null(pc.cast(col, pa.int64()), 0).to_numpy(zero_copy_only=False).astype(np.int64, copy=False)
 
 
+def _as_dictionary(col: pa.Array | pa.ChunkedArray) -> pa.DictionaryArray:
+    """Single dictionary array for `col` (string or already dictionary-encoded)."""
+    if isinstance(col, pa.ChunkedArray):
+        if pa.types.is_dictionary(col.type):
+            col = col.unify_dictionaries()
+            if col.num_chunks == 0:
+                return pa.array([], type=pa.string()).dictionary_encode()
+            dictionary = col.chunk(0).dictionary
+            indices = pa.concat_arrays([c.indices for c in col.chunks])
+            return pa.DictionaryArray.from_arrays(indices, dictionary)
+        col = col.combine_chunks()
+    if pa.types.is_dictionary(col.type):
+        return col
+    return col.dictionary_encode()
+
+
 def _dict_encode(col: pa.Array | pa.ChunkedArray) -> tuple[np.ndarray, list[str]]:
     """Dictionary-encode a string column in Arrow without materializing Python strings."""
-    arr = col.combine_chunks() if isinstance(col, pa.ChunkedArray) else col
-    enc = arr.dictionary_encode()
+    enc = _as_dictionary(col)
     codes = enc.indices.to_numpy(zero_copy_only=False).astype(np.int32, copy=False)
     return codes, enc.dictionary.to_pylist()
+
+
+def _ts_column_seconds(col: pa.Array | pa.ChunkedArray) -> np.ndarray:
+    """Like `_parse_ts_seconds`, but parses a dictionary column via its (small) dictionary."""
+    if pa.types.is_dictionary(col.type):
+        enc = _as_dictionary(col)
+        values = _parse_ts_seconds(enc.dictionary)
+        idx = pc.fill_null(enc.indices, 0).to_numpy(zero_copy_only=False)
+        out = values[idx] if len(values) else np.zeros(len(idx), dtype=np.int64)
+        nulls = ~enc.indices.is_valid().to_numpy(zero_copy_only=False)
+        if nulls.any():
+            out = out.copy()
+            out[nulls] = 0
+        return out
+    return _parse_ts_seconds(col)
+
+
+def _equals_mask(col: pa.Array | pa.ChunkedArray, value: str) -> np.ndarray:
+    """Boolean numpy mask `col == value` for string or dictionary columns."""
+    if pa.types.is_dictionary(col.type):
+        enc = _as_dictionary(col)
+        hits = np.flatnonzero(np.array(
+            [v == value for v in enc.dictionary.to_pylist()], dtype=bool))
+        idx = pc.fill_null(enc.indices, -1).to_numpy(zero_copy_only=False)
+        return np.isin(idx, hits)
+    return pc.fill_null(pc.equal(col, value), False).to_numpy(zero_copy_only=False).astype(bool)
+
+
+#: Low-cardinality string columns read dictionary-encoded (a 12M-row trades
+#: month repeats each question/market/start/end thousands of times).
+_PM_DICT_COLS = ["event", "market", "question", "outcome0", "start", "end", "winner", "side0"]
 
 
 def _date_to_epoch(text: str | int | None) -> int | None:
@@ -348,6 +422,11 @@ def _iter_kalshi_file(
         a_i, b_i = int(starts[k]), int(ends[k])
         m_slice = mid_s[a_i:b_i]
         valid = np.isfinite(m_slice) & (m_slice > 0.0) & (m_slice < 1.0)
+        c_ts_k = int(close_s[a_i])
+        if c_ts_k > 0:
+            # 1m candles are stamped at bar start; a bar starting at/after close
+            # carries post-close (outcome-known) quotes.
+            valid &= ts_s[a_i:b_i] < c_ts_k
         if int(valid.sum()) < min_bars:
             continue
 
@@ -424,7 +503,8 @@ def _iter_polymarket_prices_file(
     min_bars: int,
     resolved_only: bool,
 ) -> Iterator[Market]:
-    table = pq.read_table(str(path))
+    names = set(pq.read_schema(str(path)).names)
+    table = pq.read_table(str(path), read_dictionary=[c for c in _PM_DICT_COLS if c in names])
     if len(table) == 0:
         return
 
@@ -436,8 +516,8 @@ def _iter_polymarket_prices_file(
         return
 
     ts = _parse_ts_seconds(table["timestamp"])
-    end_arr = _parse_ts_seconds(table["end"])
-    start_arr = _parse_ts_seconds(table["start"])
+    end_arr = _ts_column_seconds(table["end"])
+    start_arr = _ts_column_seconds(table["start"])
 
     if start_ts is not None or end_ts is not None:
         keep = np.ones(len(ts), dtype=bool)
@@ -491,13 +571,19 @@ def _iter_polymarket_prices_file(
 
         t_arr = ts_s[a_i:b_i][valid]
         m_arr = p_slice[valid]
+
+        c_ts = _polymarket_close_ts(series, int(start_s[a_i]), int(end_s[a_i]))
+        if c_ts <= 0:
+            c_ts = int(t_arr[-1]) + 60
+        # Drop samples taken once the outcome is already determined.
+        pre = t_arr < c_ts
+        if int(pre.sum()) < min_bars:
+            continue
+        t_arr, m_arr = t_arr[pre], m_arr[pre]
+
         b_arr = np.clip(m_arr - hs, 0.001, 0.999)
         a_arr = np.clip(m_arr + hs, 0.001, 0.999)
         nans = np.full(len(t_arr), np.nan, dtype=np.float64)
-
-        c_ts = int(end_s[a_i])
-        if c_ts <= 0:
-            c_ts = int(t_arr[-1]) + 60
         s_ts = int(start_s[a_i]) if int(start_s[a_i]) > 0 else int(t_arr[0])
         tte = (c_ts - t_arr).astype(np.float64)
 
@@ -544,7 +630,8 @@ def _iter_polymarket_trades_file(
     real buy/sell volume and trade-inferred bid/ask quotes."""
     cols = ["timestamp", "event", "market", "question", "outcome0",
             "start", "end", "winner", "p0", "side0", "size"]
-    table = pq.read_table(str(path), columns=cols)
+    table = pq.read_table(str(path), columns=cols,
+                          read_dictionary=[c for c in _PM_DICT_COLS if c in cols])
     if len(table) == 0:
         return
 
@@ -556,8 +643,9 @@ def _iter_polymarket_trades_file(
         return
 
     ts = _parse_ts_seconds(table["timestamp"])
-    end_arr = _parse_ts_seconds(table["end"])
-    start_arr = _parse_ts_seconds(table["start"])
+    table = table.drop_columns(["timestamp"])   # the raw ISO strings are the bulk of RAM
+    end_arr = _ts_column_seconds(table["end"])
+    start_arr = _ts_column_seconds(table["start"])
 
     if start_ts is not None or end_ts is not None:
         keep = np.ones(len(ts), dtype=bool)
@@ -574,7 +662,7 @@ def _iter_polymarket_trades_file(
 
     p0 = table["p0"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
     sz = table["size"].to_numpy(zero_copy_only=False).astype(np.float64, copy=False)
-    is_buy = pc.equal(table["side0"], "BUY").to_numpy(zero_copy_only=False).astype(bool, copy=False)
+    is_buy = _equals_mask(table["side0"], "BUY")
 
     codes, uniq_markets = _dict_encode(table["market"])
 
@@ -614,7 +702,11 @@ def _iter_polymarket_trades_file(
         s_m = sz_s[a_i:b_i]
         buy_m = buy_s[a_i:b_i]
 
+        c_ts = _polymarket_close_ts(series, int(start_s[a_i]), int(end_s[a_i]))
+        # Only prints made while the outcome was still unknown may form bars.
         valid = np.isfinite(p_m) & (p_m > 0.0) & (p_m < 1.0) & (s_m > 0.0)
+        if c_ts > 0:
+            valid &= t_m < c_ts
         if not np.any(valid):
             continue
         t_m, p_m, s_m, buy_m = t_m[valid], p_m[valid], s_m[valid], buy_m[valid]
@@ -655,7 +747,6 @@ def _iter_polymarket_trades_file(
             b_arr[swapped], a_arr[swapped] = lo, hi
 
         nans = np.full(nb, np.nan, dtype=np.float64)
-        c_ts = int(end_s[a_i])
         if c_ts <= 0:
             c_ts = int(t_arr[-1]) + bar_seconds
         s_ts = int(start_s[a_i]) if int(start_s[a_i]) > 0 else int(t_arr[0])
@@ -789,7 +880,7 @@ def load_underlying(table: str, start: str | int | None = None, end: str | int |
 
     Returns `(ts_sec, close)` numpy arrays.
     """
-    from new_sandbox import parquet_store as store
+    from sandbox import parquet_store as store  # lives in `sandbox/`, not `new_sandbox/`
 
     stamps, chunk = store.scan(table, start=start, end=end, columns=["close"])
     if not len(stamps):

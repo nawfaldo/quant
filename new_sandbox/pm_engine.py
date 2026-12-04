@@ -13,6 +13,7 @@ Self-contained for prediction markets; leaves CFD (`engine.py`) and Futures
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import heapq
 import importlib
 import itertools
@@ -126,7 +127,10 @@ class BacktestConfig:
     extra_cost: float = 0.0            # extra per-leg cost in dollars (for cost sweep)
     fee_mult: float = 1.0              # 0.0 for gross-of-fee check, 1.0 = live schedule
     max_trades_per_market: int = 1     # prevent overlapping entries in the same contract
-    source: str = "prices"             # Polymarket: "prices" or "trades"
+    impact_cents: float = pmb.DEFAULT_IMPACT_CENTS  # sqrt impact (cents at 100% bar volume), taker legs
+    # Polymarket: "trades" (taker tape -> real volume, inferred bid/ask, OHLC) or
+    # "prices" (1m midpoints only: synthetic spread, no volume, no maker fills).
+    source: str = "trades"
     bar_seconds: int = 60              # Polymarket trades bar aggregation
     min_bars: int = 2
     min_spread_filter: float | None = None
@@ -156,6 +160,28 @@ class _CandidateTrade:
     p_fair: float | None
     tag: str
     exit_reason: str
+    exit_bar_volume: float | None = None
+    # Mark-to-market path while open: bar timestamps and per-contract liquidation
+    # value of the HELD side (YES -> bid, NO -> 1 - ask), from entry bar onward.
+    mark_ts: Any = None
+    mark_val: Any = None
+
+
+def quote_quality(venue: str, source: str) -> str:
+    """How trustworthy the bid/ask used for fills is for `(venue, source)`."""
+    if venue.lower() == "kalshi":
+        return "real_quotes"
+    return "trades_inferred" if source == "trades" else "approx_midpoint"
+
+
+def _check_mode(venue: str, cfg: BacktestConfig) -> None:
+    if venue.lower() == "polymarket" and cfg.source == "prices" and (
+        cfg.execution == "maker" or (cfg.exit_execution or cfg.execution) == "maker"
+    ):
+        raise SystemExit(
+            "maker fills cannot be simulated on Polymarket `prices` midpoints "
+            "(no traded high/low); use --source trades"
+        )
 
 
 def _resolve_signal(
@@ -299,6 +325,24 @@ def _resolve_signal(
         exit_fill = settle_px
         held_to_expiry = True
 
+    # Mark path: from the entry bar up to (not including) the exit bar, or up to
+    # the last pre-close bar when held to settlement.
+    if held_to_expiry:
+        mark_end = int(np.searchsorted(mkt.ts, mkt.close_ts, side="left"))
+    else:
+        mark_end = int(exit_idx)
+    mark_end = max(fill_idx + 1, min(n, mark_end))
+    mark_ts = np.asarray(mkt.ts[fill_idx:mark_end], dtype=np.int64)
+    if sig.side == 1:
+        mark_val = np.asarray(mkt.bid[fill_idx:mark_end], dtype=np.float64)
+    else:
+        mark_val = 1.0 - np.asarray(mkt.ask[fill_idx:mark_end], dtype=np.float64)
+    mark_val = np.clip(np.nan_to_num(mark_val, nan=0.0), 0.0, 1.0)
+
+    exit_bar_vol = None
+    if not held_to_expiry and exit_idx is not None and math.isfinite(mkt.volume[exit_idx]):
+        exit_bar_vol = float(mkt.volume[exit_idx])
+
     return _CandidateTrade(
         venue=mkt.venue,
         series=mkt.series,
@@ -317,6 +361,9 @@ def _resolve_signal(
         p_fair=sig.p_fair,
         tag=sig.tag,
         exit_reason=exit_reason,
+        exit_bar_volume=exit_bar_vol,
+        mark_ts=mark_ts,
+        mark_val=mark_val,
     )
 
 
@@ -344,6 +391,8 @@ def _simulate_portfolio(
     max_dd = 0.0
     daily_pnl: dict[int, float] = {}
     recent_eq_rets: list[float] = []   # rolling per-trade equity returns for realized vol targeting
+    mtm_items: list[tuple] = []        # per-trade mark paths for mark-to-market drawdown
+    first_entry_day: int | None = None
 
     def _release_up_to(ts: int):
         nonlocal cash, locked, peak_eq, max_dd
@@ -401,15 +450,44 @@ def _simulate_portfolio(
             skipped_cash += 1
             continue
 
+        # Square-root market impact on taker legs (no depth data: charge vs bar volume).
+        # Impact is the extra AVERAGE price paid sweeping deeper levels, so it is
+        # not snapped to the 1c grid (snapping would turn 0.03c into a full cent).
+        entry_fill = c.entry_fill
+        exit_fill = c.exit_fill
+        impact_usd = 0.0
+        if cfg.execution == "taker" and cfg.impact_cents > 0.0:
+            imp = pmb.volume_impact(contracts, c.bar_volume, cfg.impact_cents)
+            if imp > 0.0:
+                new_fill = entry_fill + c.side * imp
+                if not (0.0 < new_fill < 1.0):
+                    skipped_cash += 1
+                    continue
+                entry_fill = new_fill
+                contracts = pmb.fit_contracts_to_cash(
+                    c.venue, c.series, c.side, entry_fill, contracts, cash,
+                    execution=cfg.execution, fee_mult=cfg.fee_mult,
+                )
+                if contracts <= 0.0:
+                    skipped_cash += 1
+                    continue
+        if (not c.held_to_expiry and (cfg.exit_execution or cfg.execution) == "taker"
+                and cfg.impact_cents > 0.0):
+            imp_x = pmb.volume_impact(contracts, c.exit_bar_volume, cfg.impact_cents)
+            if imp_x > 0.0:
+                exit_fill = min(0.999, max(0.001, exit_fill - c.side * imp_x))
+        impact_usd = (c.side * (entry_fill - c.entry_fill)
+                      + c.side * (c.exit_fill - exit_fill)) * contracts
+
         settled = pmb.settle_pm_trade(
             venue=c.venue,
             series=c.series,
             side=c.side,
             contracts=contracts,
             entry_mid=c.entry_mid,
-            entry_fill=c.entry_fill,
+            entry_fill=entry_fill,
             exit_mid=c.exit_mid,
-            exit_fill=c.exit_fill,
+            exit_fill=exit_fill,
             held_to_expiry=c.held_to_expiry,
             execution=cfg.execution,
             exit_execution=cfg.exit_execution,
@@ -433,9 +511,10 @@ def _simulate_portfolio(
             "exit_ts": c.exit_ts,
             "hold_min": round((c.exit_ts - c.entry_ts) / 60.0, 2),
             "entry_mid": round(c.entry_mid, 5),
-            "entry_fill": round(c.entry_fill, 5),
+            "entry_fill": round(entry_fill, 5),
             "exit_mid": round(c.exit_mid, 5),
-            "exit_fill": round(c.exit_fill, 5),
+            "exit_fill": round(exit_fill, 5),
+            "impact_usd": round(impact_usd, 6),
             "outcome": c.outcome,
             "p_fair": c.p_fair,
             "exit_reason": c.exit_reason,
@@ -444,12 +523,59 @@ def _simulate_portfolio(
         }
         seq += 1
         heapq.heappush(open_heap, (c.exit_ts, seq, rec, cash_back, col))
+        mtm_items.append((c.mark_ts, c.mark_val, contracts, cash_out,
+                          settled["net_usd"], c.exit_ts))
+        if first_entry_day is None:
+            first_entry_day = c.entry_ts // 86_400
 
     # Release all remaining open positions
     _release_up_to(10**18)
 
-    summary = summarize_trades(trades, cfg.balance, max_dd, daily_pnl, skipped_cash)
+    # Calendar days with no closed trade still count (as $0) toward Sharpe.
+    if daily_pnl and first_entry_day is not None:
+        for d in range(min(first_entry_day, min(daily_pnl)), max(daily_pnl) + 1):
+            daily_pnl.setdefault(d, 0.0)
+
+    mtm_dd = _mtm_max_dd(cfg.balance, mtm_items)
+    summary = summarize_trades(trades, cfg.balance, mtm_dd, daily_pnl, skipped_cash,
+                               max_dd_closed_pct=max_dd)
     return trades, summary
+
+
+def _mtm_max_dd(balance: float, items: list) -> float:
+    """Max drawdown (%) of the mark-to-market equity curve.
+
+    Equity(t) = balance + sum over trades of f_i(t), where for an open trade
+    f_i = contracts * liquidation_value(t) - cash_risked, and after exit f_i = net.
+    """
+    if not items:
+        return 0.0
+    ts_parts, d_parts = [], []
+    for mts, mval, contracts, cash_risked, net, exit_ts in items:
+        if mts is None or len(mts) == 0:
+            ts_parts.append(np.array([exit_ts], dtype=np.int64))
+            d_parts.append(np.array([net], dtype=np.float64))
+            continue
+        f = contracts * mval - cash_risked
+        deltas = np.empty(len(f) + 1, dtype=np.float64)
+        deltas[0] = f[0]
+        deltas[1:-1] = np.diff(f)
+        deltas[-1] = net - f[-1]
+        ts_parts.append(np.append(mts, exit_ts).astype(np.int64))
+        d_parts.append(deltas)
+    ts_all = np.concatenate(ts_parts)
+    d_all = np.concatenate(d_parts)
+    order = np.argsort(ts_all, kind="stable")
+    # Net all moves at the same timestamp before measuring the curve
+    ts_sorted = ts_all[order]
+    d_sorted = d_all[order]
+    uniq_idx = np.flatnonzero(np.diff(ts_sorted)) + 1
+    step = np.add.reduceat(d_sorted, np.concatenate(([0], uniq_idx)))
+    eq = balance + np.cumsum(step)
+    peak = np.maximum.accumulate(np.concatenate(([balance], eq)))[1:]
+    with np.errstate(divide="ignore", invalid="ignore"):
+        dd = np.where(peak > 0.0, (peak - eq) / peak * 100.0, 0.0)
+    return float(max(0.0, dd.max()))
 
 
 def summarize_trades(
@@ -458,8 +584,16 @@ def summarize_trades(
     max_dd_pct: float = 0.0,
     daily_pnl: dict[int, float] | None = None,
     skipped_cash: int = 0,
+    max_dd_closed_pct: float | None = None,
 ) -> dict:
-    """Compute portfolio & statistical edge metrics matching `new_sandbox` rigor."""
+    """Compute portfolio & statistical edge metrics matching `new_sandbox` rigor.
+
+    `max_dd_pct` is the mark-to-market drawdown; `max_dd_closed_pct` is the
+    drawdown measured only at trade exits. `t_stat` assumes independent trades;
+    `t_stat_clustered` uses day-clustered standard errors (trades on the same
+    UTC day, e.g. sibling strikes or BTC/ETH at the same hour, are correlated)
+    and is the one to trust.
+    """
     n = len(trades)
     if n == 0:
         return {
@@ -470,12 +604,17 @@ def summarize_trades(
             "gross_mid_usd": 0.0,
             "fees_usd": 0.0,
             "spread_slip_usd": 0.0,
+            "impact_usd": 0.0,
             "return_pct": 0.0,
             "final_balance": round(initial_balance, 2),
             "max_dd_pct": 0.0,
+            "max_dd_closed_pct": 0.0,
             "profit_factor": 0.0,
             "avg_roi": 0.0,
             "t_stat": 0.0,
+            "t_stat_clustered": 0.0,
+            "clusters": 0,
+            "p_value": 1.0,
             "sharpe": 0.0,
             "avg_entry_price": 0.0,
             "avg_entry_cents": 0.0,
@@ -501,6 +640,18 @@ def summarize_trades(
     avg_roi = float(rois.mean())
     std_roi = float(rois.std(ddof=1)) if n > 1 else 0.0
     t_stat = (avg_roi / (std_roi / math.sqrt(n))) if std_roi > 1e-12 else 0.0
+
+    # Day-clustered (CR1) standard error of the mean ROI
+    days = np.array([t["entry_ts"] // 86_400 for t in trades], dtype=np.int64)
+    _, inv = np.unique(days, return_inverse=True)
+    g = int(inv.max()) + 1
+    t_cl = 0.0
+    if g >= 2:
+        sums = np.bincount(inv, weights=rois - avg_roi, minlength=g)
+        var_cl = float((sums * sums).sum()) / (n * n) * g / (g - 1)
+        if var_cl > 1e-24:
+            t_cl = avg_roi / math.sqrt(var_cl)
+    p_value = 0.5 * math.erfc(t_cl / math.sqrt(2.0))  # one-sided H1: mean ROI > 0
 
     # Daily annualized Sharpe (365 days since PM markets trade 7 days/week)
     sharpe = 0.0
@@ -544,12 +695,17 @@ def summarize_trades(
         "gross_mid_usd": round(gross_mid, 2),
         "fees_usd": round(fees, 2),
         "spread_slip_usd": round(sp_slip, 2),
+        "impact_usd": round(float(sum(t.get("impact_usd", 0.0) for t in trades)), 2),
         "return_pct": round(100.0 * net_usd / initial_balance, 2) if initial_balance > 0 else 0.0,
         "final_balance": round(initial_balance + net_usd, 2),
         "max_dd_pct": round(max_dd_pct, 2),
+        "max_dd_closed_pct": round(max_dd_pct if max_dd_closed_pct is None else max_dd_closed_pct, 2),
         "profit_factor": round(min(pf, 99.99), 3),
         "avg_roi": round(100.0 * avg_roi, 3),
         "t_stat": round(t_stat, 3),
+        "t_stat_clustered": round(t_cl, 3),
+        "clusters": g,
+        "p_value": round(p_value, 6),
         "sharpe": round(sharpe, 3),
         "avg_entry_price": round(avg_entry, 4),
         "avg_entry_cents": round(avg_entry * 100.0, 1),
@@ -577,6 +733,7 @@ def collect_candidates(
 ) -> tuple[list[_CandidateTrade], int]:
     """Stream markets/events for `(venue, series)` and collect resolved candidate trades."""
     cfg = cfg or BacktestConfig()
+    _check_mode(venue, cfg)
     merged = {**family.defaults, **(params or {})}
     candidates: list[_CandidateTrade] = []
     units_seen = 0
@@ -647,6 +804,7 @@ def run_backtest(
         "params": merged,
         "execution": cfg.execution,
         "source": cfg.source if venue == "polymarket" else "candles_1m",
+        "quote_quality": quote_quality(venue, cfg.source),
         "start": start,
         "end": end,
         "units_seen": units_seen,
@@ -657,28 +815,24 @@ def run_backtest(
         sweep = []
         for extra_cents in (0.0, 0.5, 1.0, 2.0, 3.0):
             s_cfg = BacktestConfig(**{**cfg.__dict__, "extra_cost": extra_cents / 100.0})
-            s_cands = [
-                _CandidateTrade(
-                    venue=c.venue, series=c.series, ticker=c.ticker, event=c.event,
-                    side=c.side, entry_ts=c.entry_ts, exit_ts=c.exit_ts,
-                    entry_mid=c.entry_mid,
-                    entry_fill=(pmb.snap_cent(c.entry_fill + c.side * (extra_cents / 100.0), c.side)
-                                if extra_cents > 0 else c.entry_fill),
-                    exit_mid=c.exit_mid,
-                    exit_fill=(c.exit_fill if c.held_to_expiry or extra_cents == 0
-                               else pmb.snap_cent(c.exit_fill - c.side * (extra_cents / 100.0), -c.side)),
-                    held_to_expiry=c.held_to_expiry, outcome=c.outcome,
-                    bar_volume=c.bar_volume, p_fair=c.p_fair, tag=c.tag,
-                    exit_reason=c.exit_reason,
-                )
-                for c in candidates
-            ]
+            s_cands = []
+            for c in candidates:
+                if extra_cents == 0:
+                    s_cands.append(c)
+                    continue
+                e_fill = pmb.snap_cent_strict(c.entry_fill + c.side * (extra_cents / 100.0), c.side)
+                if e_fill is None:   # extra cost pushes the entry off the 1..99c grid
+                    continue
+                x_fill = (c.exit_fill if c.held_to_expiry
+                          else pmb.snap_cent(c.exit_fill - c.side * (extra_cents / 100.0), -c.side))
+                s_cands.append(dataclasses.replace(c, entry_fill=e_fill, exit_fill=x_fill))
             _, s_sum = _simulate_portfolio(s_cands, s_cfg)
             sweep.append({
                 "extra_cents": extra_cents,
                 "trades": s_sum["trades"],
                 "net_usd": s_sum["net_usd"],
                 "t_stat": s_sum["t_stat"],
+                "t_stat_clustered": s_sum["t_stat_clustered"],
                 "profit_factor": s_sum["profit_factor"],
             })
         result["cost_sweep"] = sweep
@@ -760,6 +914,7 @@ def run_simplesplit(
 ) -> dict:
     """In-sample grid selection + untouched out-of-sample evaluation."""
     cfg = cfg or BacktestConfig()
+    _check_mode(venue, cfg)
     split = split_date or _auto_split_date(venue, series, source=cfg.source)
     if not split:
         raise SystemExit(f"not enough valid months for simple split on {venue}/{series}")
@@ -784,7 +939,7 @@ def run_simplesplit(
 
     for params in grid:
         s = _eval_units(family, is_units, params, cfg)
-        score = s["t_stat"] if s["trades"] >= min_is_trades else -1e6 + s["trades"]
+        score = s["t_stat_clustered"] if s["trades"] >= min_is_trades else -1e6 + s["trades"]
         if score > best_score:
             best_score = score
             best_params = params
@@ -801,6 +956,7 @@ def run_simplesplit(
         "series": series,
         "strategy": family.name,
         "split_date": split,
+        "quote_quality": quote_quality(venue, cfg.source),
         "grid_size": len(grid),
         "best_params": best_params,
         "in_sample": best_is_sum or {},
@@ -813,13 +969,45 @@ def run_simplesplit(
 # CLI
 # --------------------------------------------------------------------------- #
 
+#: Peak RSS of one worker on a 12M-row Polymarket `trades` month (measured ~2.7 GB).
+WORKER_RAM_GB = float(os.environ.get("PM_WORKER_RAM_GB") or 3.0)
+
+
+def _available_ram_gb() -> float | None:
+    """Currently available physical RAM in GB (None if unknown)."""
+    try:
+        if sys.platform == "win32":
+            import ctypes  # noqa: PLC0415
+
+            class _MemStatus(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            st = _MemStatus()
+            st.dwLength = ctypes.sizeof(_MemStatus)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return st.ullAvailPhys / 1024**3
+            return None
+        return os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024**3
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def default_workers(frac: float = 0.75) -> int:
-    """Default worker count: 75% of logical CPUs (at least 1)."""
+    """Default worker count: 75% of logical CPUs, capped so that
+    `workers * WORKER_RAM_GB` fits in currently available RAM (at least 1).
+    `PM_WORKERS` overrides both."""
     env_w = os.environ.get("PM_WORKERS")
     if env_w:
         return max(1, int(env_w))
     cpus = os.cpu_count() or 4
-    return max(1, int(cpus * frac))
+    w = max(1, int(cpus * frac))
+    ram = _available_ram_gb()
+    if ram is not None:
+        w = min(w, max(1, int(ram // WORKER_RAM_GB)))
+    return w
 
 
 def _batch_worker(job: tuple) -> dict:
@@ -850,9 +1038,41 @@ def run_batch_simplesplit(
         for (v, s, sp, src, ex, st) in jobs
     ]
     if w == 1 or len(payloads) <= 1:
-        return [_batch_worker(p) for p in payloads]
-    with ProcessPoolExecutor(max_workers=w) as pool:
-        return list(pool.map(_batch_worker, payloads))
+        results = [_batch_worker(p) for p in payloads]
+    else:
+        with ProcessPoolExecutor(max_workers=w) as pool:
+            results = list(pool.map(_batch_worker, payloads))
+    apply_multiple_testing(results)
+    return results
+
+
+def benjamini_hochberg(p_values: list[float]) -> list[float]:
+    """Benjamini-Hochberg adjusted p-values (FDR), same order as input."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adj = [1.0] * m
+    running = 1.0
+    for rank in range(m, 0, -1):
+        i = order[rank - 1]
+        running = min(running, p_values[i] * m / rank)
+        adj[i] = min(1.0, running)
+    return adj
+
+
+def apply_multiple_testing(results: list[dict]) -> None:
+    """Annotate batch results with OOS p-values corrected for the number of
+    (strategy, series, execution) combinations tried: `oos_p_bh` (FDR) and
+    `oos_p_bonferroni`. Pick survivors on these, not on raw OOS t-stats."""
+    pv = [float(r.get("out_of_sample", {}).get("p_value", 1.0)) for r in results]
+    bh = benjamini_hochberg(pv)
+    m = len(pv)
+    for r, p, q in zip(results, pv, bh):
+        r["n_trials"] = m
+        r["oos_p_value"] = round(p, 6)
+        r["oos_p_bh"] = round(q, 6)
+        r["oos_p_bonferroni"] = round(min(1.0, p * m), 6)
 
 
 def _print_coverage(venue: str, series_arg: str | None, source: str):
@@ -888,8 +1108,10 @@ def _print_summary(label: str, s: dict):
     print(
         f"[{label}] trades={s['trades']} wins={s['wins']} wr={s['win_rate']:.1f}% "
         f"net=${s['net_usd']:+.2f} (gross=${s['gross_mid_usd']:+.2f} fees=${s['fees_usd']:.2f} sp+slip=${s['spread_slip_usd']:.2f}) "
-        f"ret={s['return_pct']:+.2f}% dd={s['max_dd_pct']:.2f}% pf={s['profit_factor']:.2f} "
-        f"t={s['t_stat']:+.2f} sharpe={s['sharpe']:+.2f} avg_px={s['avg_entry_price']:.3f} hte={s['held_to_expiry_pct']:.0f}%"
+        f"impact=${s['impact_usd']:.2f} ret={s['return_pct']:+.2f}% dd_mtm={s['max_dd_pct']:.2f}% "
+        f"dd_closed={s['max_dd_closed_pct']:.2f}% pf={s['profit_factor']:.2f} "
+        f"t={s['t_stat']:+.2f} t_cl={s['t_stat_clustered']:+.2f} (days={s['clusters']}, p={s['p_value']:.4f}) "
+        f"sharpe={s['sharpe']:+.2f} avg_px={s['avg_entry_price']:.3f} hte={s['held_to_expiry_pct']:.0f}%"
     )
 
 
@@ -946,7 +1168,10 @@ def main(argv: list[str] | None = None):
         p.add_argument("--strategy", required=True, help="Strategy name from `families`")
         p.add_argument("--params", default=None, help="JSON dict of strategy parameter overrides")
         p.add_argument("--execution", default="taker", choices=["taker", "maker"])
-        p.add_argument("--source", default="prices", choices=["prices", "trades"])
+        p.add_argument("--source", default="trades", choices=["prices", "trades"],
+                       help="Polymarket only: trades (default, realistic) or prices (fast, approximate)")
+        p.add_argument("--impact-cents", type=float, default=pmb.DEFAULT_IMPACT_CENTS,
+                       help="Square-root taker impact in cents at 100%% of bar volume (0 disables)")
         p.add_argument("--balance", type=float, default=100.0)
         p.add_argument("--sizing", default="volume_vol",
                        choices=["volume_vol", "vol_target", "volume", "risk_frac", "fixed_contracts", "kelly"])
@@ -1004,7 +1229,12 @@ def main(argv: list[str] | None = None):
         max_spread_filter=args.max_spread,
         fee_mult=args.fee_mult,
         source=args.source,
+        impact_cents=args.impact_cents,
     )
+    if quote_quality(args.venue, args.source) == "approx_midpoint":
+        print("WARNING: Polymarket `prices` = 1m midpoints with a synthetic spread and no "
+              "volume (no liquidity cap, no impact). Treat results as a rough screen; "
+              "confirm with --source trades.", file=sys.stderr)
 
     if args.cmd == "backtest":
         params = _parse_params(args.params)
@@ -1021,7 +1251,7 @@ def main(argv: list[str] | None = None):
         if res.get("cost_sweep"):
             print("cost sweep:")
             for row in res["cost_sweep"]:
-                print(f"  +{row['extra_cents']:.1f}c: trades={row['trades']} net=${row['net_usd']:+.2f} t={row['t_stat']:+.2f} pf={row['profit_factor']:.2f}")
+                print(f"  +{row['extra_cents']:.1f}c: trades={row['trades']} net=${row['net_usd']:+.2f} t_cl={row['t_stat_clustered']:+.2f} pf={row['profit_factor']:.2f}")
         return
 
     if args.cmd == "simplesplit":
@@ -1039,7 +1269,7 @@ def main(argv: list[str] | None = None):
         if res.get("oos_cost_sweep"):
             print("OOS cost sweep:")
             for row in res["oos_cost_sweep"]:
-                print(f"  +{row['extra_cents']:.1f}c: trades={row['trades']} net=${row['net_usd']:+.2f} t={row['t_stat']:+.2f} pf={row['profit_factor']:.2f}")
+                print(f"  +{row['extra_cents']:.1f}c: trades={row['trades']} net=${row['net_usd']:+.2f} t_cl={row['t_stat_clustered']:+.2f} pf={row['profit_factor']:.2f}")
 
 
 if __name__ == "__main__":
